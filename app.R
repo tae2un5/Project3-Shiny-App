@@ -1,5 +1,6 @@
 
 library(shiny)
+source("pca_module.R")       # PCA tab (shoe photos, PCA, validation)
 source("data1_module.R")   # Data1 tab (full analysis + Findings A/B/C)
 source("ai_module.R")      # AI tab (ethics, AI vs. us, reflection, contribution)
 source("data2_module.R")   # Data2 tab (teammate's module, restyled)
@@ -25,7 +26,7 @@ tab_info <- data.frame(
   ),
   
   description = c(
-    "Explore shoe images through dimensionality reduction.",
+    "Search 2,000 shoe photos by their PCA scores, and test which principal components actually separate boots, sandals, shoes and slippers.",
     "Do audience tags predict a viewer's taste better than genres? Explore the data, then see a per-user prediction test on 1,000 viewers.",
     "What do movie subtitles say about a film? Compare dialogue with genres and tags, and find look-alike movies.",
     "Ethics statement, what AI did vs. what we did on each tab, team reflections and contributions."
@@ -140,6 +141,14 @@ preview_body <- function(id) {
       pv_bar("Genre+Tag","0.837", 92.5, "#70483C"),
       div(class = "pv-note", "Tags cut error 5.9% vs genre (1,000 users)"),
       pv_chips("Overview", "Genres & Tags", "Tag Features", "Experiment", "Selection", "Results"))
+  } else if (id == "pca") {
+    p <- pca_preview()
+    div(class = "preview-image pv-body",
+      div(class = "pv-head", sprintf("Test accuracy on %d unseen photos", p$n_test)),
+      pv_bar("Original", sprintf("%.1f%%", 100 * p$orig), 100 * p$orig, "#9CA3AF"),
+      pv_bar("Best", sprintf("%.1f%%", 100 * p$best), 100 * p$best, "#F9C63D"),
+      div(class = "pv-note", sprintf("%s photos, 4 categories", format(p$n_photos, big.mark = ","))),
+      pv_chips("Overview", "PC importance", "Validation"))
   } else if (id == "data2") {
     div(class = "preview-image pv-body",
       div(class = "pv-head", "Look-alike overlap @10, by method"),
@@ -272,7 +281,12 @@ analysis_page <- function(i) {
             info$color, ";"
           ),
           
-          if (info$id == "data1") {
+          if (info$id == "pca") {
+
+            # PCA: shoe-photo PCA module
+            pca_ui("pca")
+
+          } else if (info$id == "data1") {
 
             # Data1: full analysis module
             data1_ui("data1")
@@ -985,6 +999,7 @@ ui <- fluidPage(
 server <- function(input, output, session) {
 
   # Data2 tab server logic
+  pca_server("pca")
   ai_server("ai")
   data1_server("data1")
   data2_server("data2")
