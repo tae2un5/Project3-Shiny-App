@@ -281,7 +281,7 @@ data2_ui <- function(id, data_dir = "data2") {
         p(class = "d2-foot", "Title similarity is a heuristic, not verified sequel/franchise metadata. Uses a reproducible sample of up to 30 query movies."),
         fluidRow(
           column(4,
-            sliderInput(ns_seq("seq_k"), "Number of neighbours (K)", min = 5, max = 10, value = 5, step = 5),
+            radioButtons(ns_seq("seq_k"), "Number of neighbours (K)", choices = c(5, 10), selected = 5, inline = TRUE),
             actionButton(ns_seq("seq_run"), "Run robustness check", class = "btn-primary"),
             p(class = "d2-foot", "The calculation starts only when you press the button.")
           ),
