@@ -157,7 +157,7 @@ preview_body <- function(id) {
       pv_bar("Subtitle", "6.2%", 54, "#48945C"),
       pv_bar("Tag",      "8.2%", 71, "#CC2027"),
       div(class = "pv-note", "34,290 movies with subtitle text"),
-      pv_chips("Coverage", "Dialogue", "Genre vs Tags", "Movie Explorer"))
+      pv_chips("Coverage", "Dialogue", "Title check", "Genre vs Tags", "Movie Explorer"))
   } else if (id == "ai") {
     div(class = "preview-image pv-body",
       div(class = "pv-head", "What this tab contains"),

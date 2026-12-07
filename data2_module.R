@@ -100,6 +100,9 @@ d2_css <- "
 .d2-root .selectize-input.focus{border-color:#48945C;box-shadow:0 0 0 2px rgba(72,148,92,.2)}
 .d2-root .selectize-dropdown .active{background:#E9F3EC;color:#202124}
 
+.d2-root .btn-primary{background:#48945C;border-color:#48945C;color:#fff;border-radius:8px}
+.d2-root .btn-primary:hover{background:#3b7a4c;border-color:#3b7a4c}
+
 /* tables */
 .d2-root table{font-size:13px}
 .d2-root table th{background:#F7F8FA;color:#4B5563;font-weight:700;border-bottom:1px solid #E5E7EB !important}
@@ -213,6 +216,7 @@ cmp_example_choices <- function(d) {
 # =============================================================================
 data2_ui <- function(id, data_dir = "data2") {
   ns <- NS(id)
+  ns_seq <- NS(paste0(id, "_sequel"))  # namespace for robustness-check controls
   d  <- data2_load_data(data_dir)
   if (!is.null(d$missing)) {
     return(tagList(
@@ -269,7 +273,23 @@ data2_ui <- function(id, data_dir = "data2") {
               tableOutput(ns("g_table")),
               div(class = "d2-foot", "Character names and other movie-specific words can show up here. They are a known limit of word-count methods.")
             )
-          )
+          ),
+        # ADD: title-similarity robustness check inside this existing tab
+        hr(),
+        h4("Robustness check: Does title similarity drive genre agreement?"),
+        p("Checks whether dialogue-neighbour genre agreement remains after excluding movies with similar titles."),
+        p(class = "d2-foot", "Title similarity is a heuristic, not verified sequel/franchise metadata. Uses a reproducible sample of up to 30 query movies."),
+        fluidRow(
+          column(4,
+            sliderInput(ns_seq("seq_k"), "Number of neighbours (K)", min = 5, max = 10, value = 5, step = 5),
+            actionButton(ns_seq("seq_run"), "Run robustness check", class = "btn-primary"),
+            p(class = "d2-foot", "The calculation starts only when you press the button.")
+          ),
+          column(8, uiOutput(ns_seq("seq_status")))
+        ),
+        plotOutput(ns_seq("seq_plot"), height = 480),
+        tableOutput(ns_seq("seq_table")),
+        uiOutput(ns_seq("seq_note"))
         ),
         # ------------------------------------------- Genre vs tags vs dialogue
         tabPanel("Genre vs tags vs dialogue", br(),
@@ -765,6 +785,220 @@ data2_server <- function(id, data_dir = "data2") {
       d2_note(sprintf(paste0("%d of the %d nearest movies share at least one genre with \"%s\". ",
                              "This only describes similarity of words; it is not a statement about what viewers like."),
                       sum(s$shared), length(s$top), meta$title[s$row]))
+    })
+  })
+}
+
+# Preserve the original server function before adding the sibling module.
+.data2_server_original_before_seq_addon <- data2_server
+
+# =============================================================================
+# ADD-ONLY EXTENSION: title-similarity robustness check in the existing
+# "What the dialogue says" tab. Original UI/server code above is retained.
+# =============================================================================
+d2_seq_title_tokens <- function(x) {
+  x <- tolower(as.character(x))
+  x <- gsub("\\([0-9]{4}\\)", " ", x, perl = TRUE)
+  x <- gsub("\\b(episode|part|chapter|volume|vol)\\s+[0-9ivx]+\\b",
+            " ", x, perl = TRUE)
+  x <- gsub("\\b[0-9]+\\b", " ", x, perl = TRUE)
+  x <- gsub("[^a-z0-9]+", " ", x, perl = TRUE)
+  z <- unlist(strsplit(trimws(x), "\\s+"), use.names = FALSE)
+  setdiff(unique(z), c("the", "a", "an", "of", "and", "in", "on",
+                       "to", "for", "with", "from", "at", "by"))
+}
+
+d2_seq_title_similar <- function(a, b) {
+  if (length(a) == 0L || length(b) == 0L) return(FALSE)
+  common <- length(intersect(a, b))
+  jac <- common / length(union(a, b))
+  common >= 2L && (setequal(a, b) || jac >= 0.5)
+}
+
+# Run the new analysis in a separate module namespace. The original server
+# function is still called unchanged.
+data2_server <- function(id, data_dir = "data2") {
+  .data2_server_original_before_seq_addon(id, data_dir)
+
+  moduleServer(paste0(id, "_sequel"), function(input, output, session) {
+    d <- data2_load_data(data_dir)
+    validate_data <- !is.null(d$missing)
+    if (validate_data) return(invisible(NULL))
+
+    output$seq_status <- renderUI({
+      if (input$seq_run == 0) {
+        p("No calculation has been run yet.")
+      } else {
+        p("Calculation requested. The progress indicator appears while it runs.")
+      }
+    })
+
+    seq_result <- eventReactive(input$seq_run, {
+      n <- nrow(d$Zn)
+      validate(need(n > 1L, "Not enough movies for this analysis."))
+
+      k <- min(as.integer(input$seq_k), n - 1L)
+      eligible <- which(lengths(d$gsets) > 0L)
+      validate(need(length(eligible) > 0L,
+                    "No movies with genre labels were found."))
+
+      # Reproducible sample of at most 30 movies; restore R's prior RNG state.
+      had_seed <- exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)
+      if (had_seed) old_seed <- get(".Random.seed", envir = .GlobalEnv)
+      set.seed(2026)
+      query_rows <- sample(eligible, min(30L, length(eligible)))
+      if (had_seed) {
+        assign(".Random.seed", old_seed, envir = .GlobalEnv)
+      } else if (exists(".Random.seed", envir = .GlobalEnv, inherits = FALSE)) {
+        rm(".Random.seed", envir = .GlobalEnv)
+      }
+
+      # Precompute title tokens and genre prevalence only once.
+      title_tokens <- lapply(d$meta$title, d2_seq_title_tokens)
+      genre_counts <- table(unlist(d$gsets, use.names = FALSE))
+      candidate_n <- min(n - 1L, 100L)
+      rows <- vector("list", length(query_rows))
+
+      withProgress(message = "Running title-similarity robustness check",
+                   value = 0, {
+        for (ii in seq_along(query_rows)) {
+          r <- query_rows[ii]
+
+          # One cosine-similarity pass for each sampled query movie.
+          sims <- drop(d$Zn %*% d$Zn[r, ])
+          sims[r] <- -Inf
+          ranked <- order(sims, decreasing = TRUE)
+          candidates <- head(ranked, candidate_n)
+          before <- head(ranked, k)
+
+          # Only inspect title similarity in the first 100 neighbours.
+          title_flag <- vapply(candidates, function(j) {
+            d2_seq_title_similar(title_tokens[[r]], title_tokens[[j]])
+          }, logical(1))
+
+          # Refill the neighbour list after excluding title-similar candidates.
+          after <- head(candidates[!title_flag], k)
+          gset <- d$gsets[[r]]
+
+          one_query <- lapply(gset, function(g) {
+            count_g <- if (g %in% names(genre_counts)) {
+              as.numeric(genre_counts[[g]])
+            } else {
+              0
+            }
+            random_rate <- max(0, (count_g - 1) / (n - 1))
+
+            before_rate <- mean(vapply(before, function(j) {
+              g %in% d$gsets[[j]]
+            }, logical(1)))
+
+            after_rate <- if (length(after) > 0L) {
+              mean(vapply(after, function(j) {
+                g %in% d$gsets[[j]]
+              }, logical(1)))
+            } else {
+              NA_real_
+            }
+
+            before_candidate_positions <- match(before, candidates)
+            title_share <- mean(title_flag[before_candidate_positions],
+                                na.rm = TRUE)
+
+            data.frame(
+              genre = g,
+              before = before_rate,
+              after = after_rate,
+              random = random_rate,
+              title_share = title_share,
+              stringsAsFactors = FALSE
+            )
+          })
+
+          rows[[ii]] <- do.call(rbind, one_query)
+          incProgress(1 / length(query_rows),
+                      detail = paste(ii, "of", length(query_rows), "movies"))
+        }
+      })
+
+      raw <- do.call(rbind, rows)
+      agg <- aggregate(
+        cbind(before, after, random, title_share) ~ genre,
+        data = raw,
+        FUN = function(x) mean(x, na.rm = TRUE)
+      )
+      pair_counts <- as.data.frame(table(raw$genre),
+                                   stringsAsFactors = FALSE)
+      names(pair_counts) <- c("genre", "query_genre_pairs")
+      pair_counts$query_genre_pairs <- as.integer(pair_counts$query_genre_pairs)
+      agg <- merge(agg, pair_counts, by = "genre", sort = FALSE)
+      agg <- agg[order(agg$before - agg$after, decreasing = TRUE), ]
+
+      list(
+        summary = agg,
+        n_queries = length(query_rows),
+        k = k,
+        title_share = mean(raw$title_share, na.rm = TRUE)
+      )
+    }, ignoreInit = TRUE)
+
+    output$seq_plot <- renderPlot({
+      res <- seq_result()
+      validate(need(!is.null(res), "Press the button to run the analysis."))
+      df <- res$summary
+      long <- rbind(
+        data.frame(genre = df$genre, measure = "Before title filtering",
+                   rate = df$before * 100),
+        data.frame(genre = df$genre, measure = "After title filtering",
+                   rate = df$after * 100),
+        data.frame(genre = df$genre, measure = "Random baseline",
+                   rate = df$random * 100)
+      )
+      long$genre <- factor(long$genre, levels = rev(df$genre))
+      ggplot(long, aes(genre, rate, fill = measure)) +
+        geom_col(position = position_dodge(width = 0.82), width = 0.74) +
+        coord_flip() +
+        scale_fill_manual(values = c(
+          "Before title filtering" = "#48945C",
+          "After title filtering" = "#CC2027",
+          "Random baseline" = "#D1D5DB"
+        )) +
+        labs(
+          title = "Genre agreement before and after title filtering",
+          subtitle = paste0("Up to ", res$n_queries,
+                            " sampled query movies; K = ", res$k,
+                            "; title check limited to top 100 candidates"),
+          x = NULL, y = "Neighbours sharing the query genre (%)",
+          fill = NULL
+        ) +
+        d2_theme()
+    })
+
+    output$seq_table <- renderTable({
+      res <- seq_result()
+      validate(need(!is.null(res), ""))
+      x <- res$summary
+      data.frame(
+        Genre = x$genre,
+        `Before filtering` = sprintf("%.1f%%", 100 * x$before),
+        `After filtering` = sprintf("%.1f%%", 100 * x$after),
+        `Random baseline` = sprintf("%.1f%%", 100 * x$random),
+        `Title-similar share` = sprintf("%.1f%%", 100 * x$title_share),
+        `Query-genre pairs` = x$query_genre_pairs,
+        check.names = FALSE
+      )
+    })
+
+    output$seq_note <- renderUI({
+      res <- seq_result()
+      validate(need(!is.null(res), ""))
+      d2_note(
+        sprintf(
+          paste0("The analysis sampled %d query movies. On average, %.1f%% of the original top-K neighbours ",
+                 "were title-similar. Compare the before/after values to assess sensitivity."),
+          res$n_queries, 100 * res$title_share
+        ),
+        "Important: title similarity is not proof that two movies are sequels. The sample and top-100 candidate limit make this a faster robustness diagnostic, not an exact reproduction of the original full-data estimate."
+      )
     })
   })
 }
